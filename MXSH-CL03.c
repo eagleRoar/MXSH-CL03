@@ -1,7 +1,7 @@
 //====================================================================//
 // 项目：MXSH-CL03（伸缩露营灯增加灯板）
 // 主控：XC8P8508（SOP14，OTP 2K×14bit ROM，IRC 8MHz/4 Clocks，Fcpu=2MHz）
-// 版本：0.0.2
+// 版本：0.0.3
 //   0.0.1：初版，按需求表 R-01~R-21 实现：
 //          霍尔总开关/默认常亮4200K、短按四档循环、长按无极调光(反向)、
 //          定时档2700K+30min+ZS、RGB自动变色/双击锁色、红光慢闪500ms、
@@ -9,6 +9,14 @@
 //   0.0.2：上电先检测 2.9V（R-20）：未插充电器且 VDD<2.9V(LVD) 时
 //          不先点亮 4200K，直接进入低电保护/低功耗（红灯闪 3s 后关机
 //          SLEEP，仅充电器可唤醒）；否则仍按霍尔状态进入默认常亮档
+//   0.0.3：按客户 2026-12-26 确认修改：
+//          1) 无极调光最低亮度 30%（30~100%）；每次长按方向与上次相反，
+//             100% 长按降到 30% 后，下次长按从 30% 往上调到 100%，循环
+//          2) 彩灯自动变色顺序按哈瑞宝：红->绿->橙->黄->蓝->粉（无 Off），
+//             每色约 1s 自动切换
+//          3) 用户休眠插 USB(P53)：4200K 闪 3 次 -> 进入 OFF 档待机（不直接
+//             常亮）；OFF 档下短按或霍尔低电平(打开)才默认 4200K；
+//             插 USB 不影响其他功能，可边充边用
 //
 // 需求依据：01-requirment/需求表 - 20261224.xlsx
 // 原理图  ：02-schematic/JX-XR-MXSH–CL03V1.pdf
@@ -47,11 +55,15 @@
 //   短按循环：常亮4200K -> 定时档2700K(30min,ZS亮) -> 彩灯RGB自动变色
 //             -> 红光慢闪(500ms亮/500ms灭) -> OFF档 -> 常亮4200K
 //   长按(常亮/定时/彩灯)：按住500ms进入无极调光，每50ms步进1%，
-//        方向降到0或升到100为止；每完成一次反向，下次长按反向
-//   彩灯档快速短按两次：锁定当前颜色；再快速短按两次恢复自动变色(6s一圈)
+//        亮度范围 30%~100%（最低30%）；每次长按方向与上次相反：
+//        100% 长按降至 30%，下次长按从 30% 升至 100%，如此循环
+//   彩灯档快速短按两次：锁定当前颜色；再快速短按两次恢复自动变色
+//   彩灯自动变色顺序（按哈瑞宝）：红->绿->橙->黄->蓝->粉->红（无Off），
+//        每色约 1s 自动切换
 //   OFF档长按3s：红灯闪3次(200ms亮/200ms灭) -> 用户休眠(SLEEP)
 //   用户休眠：长按3s -> 4200K闪3次(200ms亮/灭) -> 退出并进默认常亮档；
-//        插入充电器(P53高) -> 直接退出休眠进默认常亮档；短按不退出
+//        插入充电器(P53高) -> 4200K闪3次 -> 进入OFF档待机（全灭），
+//        之后短按或霍尔低电平(打开)才默认 4200K；插USB可边充边用；短按不退出
 //   低电保护：未插充电器且 VBAT<2.9V 持续200ms -> 红灯闪3s(250ms亮/灭×6)
 //        -> 关机休眠，仅充电器(P53)可唤醒激活；充电中不触发；红灯闪灯期间
 //        插充电器立即取消并恢复默认常亮档
@@ -81,7 +93,7 @@
 #endif
 
 //==================== 版本标识 ====================//
-#define VERSION    "0.0.2"
+#define VERSION    "0.0.3"
 
 //==================== 引脚宏 ====================//
 #define PIN_KEY_MASK     0x04       // P52
@@ -105,8 +117,9 @@
 #define KEY_DIM_MS       500
 #define KEY_SLEEP_MS     3000
 #define DIM_STEP_MS      50
+#define DIM_MIN          30          // 无极调光最低亮度 30%（客户 2026-12-26 确认）
 #define TIMER_30MIN_SEC  1800
-#define RGB_STEP_MS      20
+#define RGB_COLOR_MS     1000        // 彩灯自动变色每色保持 1s
 #define RED_HALF_MS      500
 #define BLINK_HALF_MS    200
 #define LOWBAT_HALF_MS   250
@@ -116,7 +129,7 @@
 //==================== 全局变量（全部显式赋初值，不做整片清 RAM）====================//
 volatile unsigned char g_ms;        // 1ms 节拍（TCC ISR 递增）
 unsigned char g_state;
-unsigned char g_bright;             // 当前档亮度 0~100
+unsigned char g_bright;             // 当前档亮度 30~100（DIM_MIN~100）
 unsigned char g_dim_up;             // 下次长按调光方向 0=降 1=升
 unsigned char g_lvd_cnt;            // LVD 低电滤波计数(ms)
 
@@ -132,10 +145,9 @@ unsigned char g_kdim_ms;            // 调光步进计时
 unsigned int  g_khold;              // 按下持续时间(ms)
 unsigned int  g_kwait;              // 单击等待(ms)，用于双击判定
 
-// RGB 自动变色
-unsigned char g_rgb_seg;            // 色段 0~5
-unsigned char g_rgb_frac;           // 色段内进度 0~100
-unsigned char g_rgb_ms;             // 步进计时
+// RGB 自动变色（哈瑞宝顺序：红->绿->橙->黄->蓝->粉，无 Off）
+unsigned char g_rgb_seg;            // 颜色序号 0红 1绿 2橙 3黄 4蓝 5粉
+unsigned int  g_rgb_ms;             // 当前颜色保持计时(ms)，16 位避免 >255 常数比较恒假
 unsigned char g_rgb_lock;           // 1=锁定颜色
 
 // 红光慢闪（半周期 500ms，必须用 16 位，8 位比较 500 会被编译器判恒假）
@@ -177,7 +189,7 @@ unsigned char file_hold_3s(void);
 void file_blink_red3(void);
 void file_blink_white3(void);
 void file_lowbat_protect(void);
-void file_user_sleep(void);
+unsigned char file_user_sleep(void);
 void file_hall_off(void);
 void file_off_standby(void);
 
@@ -314,7 +326,6 @@ void file_init(void)
     g_khold = 0;
     g_kwait = 0;
     g_rgb_seg = 0;
-    g_rgb_frac = 0;
     g_rgb_ms = 0;
     g_rgb_lock = 0;
     g_red_ms = 0;
@@ -461,24 +472,24 @@ void file_apply_bright(void)
 }
 
 //====================================================================//
-// RGB 自动变色：6 段线性过渡(红->黄->绿->青->蓝->品红->红)，一圈 6s
+// RGB 自动变色（按哈瑞宝顺序，无 Off）：
+//   红 -> 绿 -> 橙 -> 黄 -> 蓝 -> 粉 -> 红，每色约 1s
+//   橙 = 红全亮+绿半亮；粉 = 红全亮+蓝全亮（与哈瑞宝配色一致）
 //====================================================================//
 void file_rgb_update(void)
 {
     unsigned char r;
     unsigned char g;
     unsigned char b;
-    unsigned char f;
 
-    f = g_rgb_frac;
     switch (g_rgb_seg)
     {
-        case 0: r = 100;     g = f;       b = 0;   break;
-        case 1: r = 100 - f; g = 100;     b = 0;   break;
-        case 2: r = 0;       g = 100;     b = f;   break;
-        case 3: r = 0;       g = 100 - f; b = 100; break;
-        case 4: r = f;       g = 0;       b = 100; break;
-        default: r = 100;    g = 0;       b = 100 - f; break;
+        case 0: r = 100; g = 0;   b = 0;   break;    // 红
+        case 1: r = 0;   g = 100; b = 0;   break;    // 绿
+        case 2: r = 100; g = 50;  b = 0;   break;    // 橙
+        case 3: r = 100; g = 100; b = 0;   break;    // 黄
+        case 4: r = 0;   g = 0;   b = 100; break;    // 蓝
+        default: r = 100; g = 0;  b = 100; break;    // 粉
     }
     file_pwm_duty(1, file_rgb_pdc(r));   // 红 P61/PWM1
     file_pwm_duty(2, file_rgb_pdc(g));   // 绿 P60/PWM2
@@ -492,18 +503,13 @@ void file_rgb_task(void)
         return;
     }
     g_rgb_ms++;
-    if (g_rgb_ms >= RGB_STEP_MS)
+    if (g_rgb_ms >= RGB_COLOR_MS)
     {
         g_rgb_ms = 0;
-        g_rgb_frac += 2;
-        if (g_rgb_frac > 100)
+        g_rgb_seg++;
+        if (g_rgb_seg >= 6)
         {
-            g_rgb_frac = 0;
-            g_rgb_seg++;
-            if (g_rgb_seg >= 6)
-            {
-                g_rgb_seg = 0;
-            }
+            g_rgb_seg = 0;
         }
         file_rgb_update();
     }
@@ -605,7 +611,6 @@ void file_enter_rgb(void)
     g_dim_up = 0;
     g_lvd_cnt = 0;
     g_rgb_seg = 0;
-    g_rgb_frac = 0;
     g_rgb_ms = 0;
     g_rgb_lock = 0;
     file_key_reset();
@@ -750,7 +755,7 @@ void file_key_task(void)
                 }
                 else
                 {
-                    if (g_bright > 0)
+                    if (g_bright > DIM_MIN)
                     {
                         g_bright--;
                     }
@@ -987,10 +992,12 @@ void file_lowbat_protect(void)
 
 //====================================================================//
 // 用户休眠：SLEEP 等 P52 长按 3s 或 P53 充电器
-//   退出：长按3s -> 4200K闪3次 -> 返回默认常亮档
-//         插充电器 -> 直接返回默认常亮档
+//   返回值：0 = 长按3s 退出 -> 进默认常亮档
+//           1 = 插 USB 激活 -> 回 OFF 档待机（不直接常亮）
+//   长按3s -> 4200K闪3次 -> 返回0；
+//   插充电器 -> 4200K闪3次 -> 返回1（之后短按/霍尔打开才默认4200K）
 //====================================================================//
-void file_user_sleep(void)
+unsigned char file_user_sleep(void)
 {
     unsigned char r;
     file_all_off();
@@ -999,7 +1006,9 @@ void file_user_sleep(void)
         file_sleep_p5(0x0C);        // P52 按键 + P53 充电器
         if (VBUS_PLUGGED())
         {
-            return;
+            file_blink_white3();    // USB 激活：4200K 闪 3 次
+            g_state = ST_OFF;
+            return 1;               // 回 OFF 档待机
         }
         if (KEY_DOWN())
         {
@@ -1007,7 +1016,7 @@ void file_user_sleep(void)
             if (r == 1)
             {
                 file_blink_white3();
-                return;
+                return 0;           // 长按 3s 退出 -> 默认常亮档
             }
         }
     }
@@ -1028,7 +1037,9 @@ void file_hall_off(void)
 //====================================================================//
 // OFF 档待机：SLEEP 等 P52 按键 / P54 霍尔
 //   短按(<3s)：退出，进默认常亮档
-//   长按(>=3s)：红灯闪3次 -> 用户休眠 -> 退出后进默认常亮档
+//   长按(>=3s)：红灯闪3次 -> 用户休眠
+//        - 长按3s 退出休眠 -> 进默认常亮档
+//        - 插 USB 激活(4200K闪3次) -> 仍留 OFF 档待机（不直接亮灯）
 //   霍尔变为高：全灭等待霍尔回低 -> 再进默认常亮档
 //====================================================================//
 void file_off_standby(void)
@@ -1057,8 +1068,11 @@ void file_off_standby(void)
             if (r == 1)
             {
                 file_blink_red3();
-                file_user_sleep();
-                return;
+                if (file_user_sleep() == 1)
+                {
+                    continue;       // USB 激活：4200K闪3次后回 OFF 档待机
+                }
+                return;             // 长按3s 退出：进默认常亮档
             }
             return;                 // 短按 -> 常亮 4200K
         }
