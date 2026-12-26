@@ -1,0 +1,26 @@
+# ============================================================
+# 矽杰微固件工程 Git 规则（仓库根 = 03-source/<固件名>/）
+#   只跟踪源码：*.c / *.h / *.mpj（含 debug/、release/ 子目录）
+#   其余全部忽略：01-readme.txt、obj/、Build.bat、编译产物
+#   （lst/hex/map/xbin/cod/cof/cofv/asm/o/err/out）
+#   目的：git status 只显示代码修改，提交与推送只包含代码
+# ============================================================
+
+# 默认忽略本目录下所有内容，再逐级白名单放行源码
+/*
+!/.gitignore
+!/*.c
+!/*.h
+!/*.mpj
+
+# debug/、release/ 子目录下的 .c / .h / .mpj（wrapper 与 mpj）
+!/debug/
+!/release/
+/debug/*
+!/debug/*.c
+!/debug/*.h
+!/debug/*.mpj
+/release/*
+!/release/*.c
+!/release/*.h
+!/release/*.mpj

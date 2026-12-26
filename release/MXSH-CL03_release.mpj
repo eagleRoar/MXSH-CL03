@@ -1,0 +1,30 @@
+<?xml version="1.0" encoding="UTF-8" standalone="no"?>
+<Project>
+	<Name>MXSH-CL03_release</Name>
+	<Path>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\release</Path>
+	<Chip>XC8P8508</Chip>
+	<FilterIndex>2</FilterIndex>
+	<FontSize>27</FontSize>
+	<Previous_Instruction_Set>0</Previous_Instruction_Set>
+	<FileList>
+		<File>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\release\main_release.c</File>
+		<File>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\MXSH-CL03.c</File>
+	</FileList>
+	<H_FileList>
+		<H_File>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\XC8P8508.h</H_File>
+		<H_File>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\XJ_8508Define.h</H_File>
+	</H_FileList>
+	<List_FileList>
+		<List_File>E:\1.workspace\28.矽杰微\09-伸缩露营灯\03-source\MXSH-CL03\release\MXSH-CL03_release.lst</List_File>
+	</List_FileList>
+	<Options>
+		<OPTIONVALUE0>1FE8</OPTIONVALUE0>
+		<OPTIONVALUE1>3F77</OPTIONVALUE1>
+		<OPTIONVALUE2>08FF</OPTIONVALUE2>
+		<OPTIONVALUE3>2AFF</OPTIONVALUE3>
+		<OPTIONVALUE4>3FFF</OPTIONVALUE4>
+		<OPTIONVALUE5>3FFF</OPTIONVALUE5>
+		<OPTIONVALUE6>3FFC</OPTIONVALUE6>
+		<OPTIONVALUE7>FFFF</OPTIONVALUE7>
+	</Options>
+</Project>
