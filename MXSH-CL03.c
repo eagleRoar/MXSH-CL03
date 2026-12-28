@@ -1,7 +1,7 @@
 //====================================================================//
 // 项目：MXSH-CL03（伸缩露营灯增加灯板）
 // 主控：XC8P8508（SOP14，OTP 2K×14bit ROM，IRC 8MHz/4 Clocks，Fcpu=2MHz）
-// 版本：0.0.5
+// 版本：0.0.6
 //   0.0.1：初版，按需求表 R-01~R-21 实现：
 //          霍尔总开关/默认常亮4200K、短按四档循环、长按无极调光(反向)、
 //          定时档2700K+30min+ZS、RGB自动变色/双击锁色、红光慢闪500ms、
@@ -28,9 +28,19 @@
 //             不含任何档位/灯效/定时逻辑，业务层按事件分发
 //          2) 分四层：系统硬件(bsp_) -> 按键(key_) -> 灯效输出(lamp_)
 //             -> 业务模式(mode_)；模式进入/切换/任务/按键响应各司其职
-//          3) 修正命名：mode_enter_w4200() 明确表示“进入并点亮默认
+//          3) 修正命名：mode_enter_4200k() 明确表示“进入并点亮默认
 //             4200K 常亮档”；休眠中按住按键时插 USB 也按 USB 激活处理
 //          功能/时序/参数与 0.0.4 一致
+//   0.0.6：按客户反馈优化 2 点：
+//          1) 无极调光最低亮度 30% -> 10%（范围 10~100%），反向循环不变
+//          2) 彩灯自动变色改为平滑渐变（原来每色跳变）：三路 PWM 通道值
+//             每 20ms 走一步、每段 50 步(约 1s)线性渐变到下一色，顺序仍为
+//             红->绿->橙->黄->蓝->粉->红；双击锁色停在当前颜色（渐变
+//             中间色也停住）；自动渐变/锁色时均可长按无极调光
+//          3) 命名整理（行为不变）：数字/缩写含义写清楚，如 blink_red3 ->
+//             blink_red_3_time、blink_white3 -> blink_white_3_time、
+//             MODE_W4200 -> MODE_4200K、KEY_DB_MS -> KEY_DEBOUNCE_MS、
+//             g_rgb_seg -> g_rgb_target、g_key_hold3_sent -> g_key_long_3s_sent
 //
 // 需求依据：01-requirment/需求表 - 20261224.xlsx
 // 原理图  ：02-schematic/JX-XR-MXSH–CL03V1.pdf
@@ -67,14 +77,15 @@
 //        4200K 100%，ZS 灭
 //   霍尔打开(P54 高->低)：默认常亮档 4200K 100%，ZS 灭
 //   霍尔高：关闭所有灯并休眠等待霍尔变低（按键无效）
-//   短按循环：常亮4200K -> 定时档2700K(30min,ZS亮) -> 彩灯RGB自动变色
+//   短按循环：常亮4200K -> 定时档2700K(30min,ZS亮) -> 彩灯RGB自动渐变
 //             -> 红光慢闪(500ms亮/500ms灭) -> OFF档 -> 常亮4200K
 //   长按(常亮/定时/彩灯)：按住500ms进入无极调光，每50ms步进1%，
-//        亮度范围 30%~100%（最低30%）；每次长按方向与上次相反：
-//        100% 长按降至 30%，下次长按从 30% 升至 100%，如此循环
-//   彩灯档快速短按两次：锁定当前颜色；再快速短按两次恢复自动变色
-//   彩灯自动变色顺序（按哈瑞宝）：红->绿->橙->黄->蓝->粉->红（无Off），
-//        每色约 1s 自动切换
+//        亮度范围 10%~100%（最低10%）；每次长按方向与上次相反：
+//        100% 长按降至 10%，下次长按从 10% 升至 100%，如此循环
+//   彩灯档快速短按两次：锁定当前颜色（渐变中间色也停住）；再快速短按两次
+//        恢复自动渐变
+//   彩灯自动渐变顺序（按哈瑞宝）：红->绿->橙->黄->蓝->粉->红（无Off），
+//        每 20ms 更新一步、约 1s 平滑渐变到下一色；渐变/锁色时均可调光
 //   OFF档长按3s：红灯闪3次(200ms亮/200ms灭) -> 用户休眠(SLEEP)
 //   用户休眠：长按3s -> 4200K闪3次(200ms亮/灭) -> 退出并进默认常亮档；
 //        插入充电器(P53高) -> 4200K闪3次 -> 进入OFF档待机（全灭），
@@ -118,7 +129,7 @@
 #endif
 
 //==================== 版本标识 ====================//
-#define VERSION    "0.0.5"
+#define VERSION    "0.0.6"
 
 //==================== 引脚与电平宏 ====================//
 #define PIN_KEY_MASK     0x04       // P52
@@ -134,11 +145,11 @@
 
 //==================== 工作模式（业务状态）====================//
 #define MODE_OFF         0          // OFF 档（SLEEP 待机）
-#define MODE_W4200       1          // 常亮档 4200K
-#define MODE_W2700       2          // 定时档 2700K + 30min + ZS
+#define MODE_4200K       1          // 常亮档 4200K
+#define MODE_2700K       2          // 定时档 2700K + 30min + ZS
 #define MODE_RGB         3          // 彩灯档 RGB 自动变色/锁色
-#define MODE_REDFLASH    4          // 红光慢闪档
-#define MODE_LOWBAT      5          // 低电保护/关机休眠
+#define MODE_RED_FLASH    4          // 红光慢闪档
+#define MODE_LOW_BAT      5          // 低电保护/关机休眠
 
 //==================== 按键上下文与事件 ====================//
 #define KEY_CTX_ACTIVE   0          // 活动档：单击延迟300ms判双击，长按500ms调光
@@ -153,58 +164,66 @@
 #define KEY_EVT_RELEASE  5          // 长按后松开
 
 //==================== 时间参数 ====================//
-#define KEY_DB_MS        10
-#define KEY_DOUBLE_MS    300
-#define KEY_DIM_MS       500
-#define KEY_SLEEP_MS     3000
-#define DIM_STEP_MS      50
-#define DIM_MIN          30          // 无极调光最低亮度 30%（客户 2026-12-26 确认）
-#define TIMER_30MIN_SEC  1800
-#define RGB_COLOR_MS     1000        // 彩灯自动变色每色保持 1s
-#define RED_HALF_MS      500
-#define BLINK_HALF_MS    200
-#define LOWBAT_HALF_MS   250
-#define LOWBAT_CNT       6
-#define LVD_FILTER_MS    200
+#define KEY_DEBOUNCE_MS        10     // 按键去抖 10ms
+#define KEY_DOUBLE_MS          300    // 双击判定窗口 300ms
+#define KEY_LONG_MS            500    // 活动档长按判定 500ms（进入调光）
+#define KEY_LONG_3S_MS         3000   // OFF/休眠档长按判定 3000ms（3s 进休眠/退出）
+#define DIM_STEP_MS            50     // 调光步进周期 50ms（每步 1%）
+#define DIM_MIN_PCT            10     // 无极调光最低亮度 10%（客户 2026-12-28 由 30% 降到 10%）
+#define TIMER_30MIN_SEC        1800   // 定时档 30min 倒计时（秒）
+#define RGB_FADE_STEP_MS       20     // 彩灯渐变步进 20ms
+#define RGB_FADE_STEPS         50     // 每段渐变步数：50 步 x 20ms = 1s 过渡到下一色
+#define RED_FLASH_HALF_MS      500    // 红光慢闪半周期 500ms
+#define BLINK_HALF_MS          200    // 提示闪灯（闪 3 次）半周期 200ms
+#define LOW_BAT_HALF_MS        250    // 低电红灯闪烁半周期 250ms
+#define LOW_BAT_BLINK_CNT      6      // 低电红灯闪烁次数 6 次（共 3s）
+#define LVD_FILTER_MS          200    // LVD 低电 200ms 滤波
 
 //==================== 全局变量（全部在 bsp_init 显式赋初值，不清整片 RAM）====================//
-volatile unsigned char g_ms;        // 1ms 节拍（TCC ISR 递增）
+volatile unsigned char g_tick_ms;           // 1ms 节拍（TCC ISR 递增，bsp_tick_wait 消耗）
 
 // 业务状态
-unsigned char g_mode;
-unsigned char g_bright;             // 当前档亮度 30~100
-unsigned char g_dim_up;             // 下次长按调光方向 0=降 1=升
-unsigned char g_dimming;            // 1=正在长按调光
-unsigned char g_lvd_cnt;            // LVD 低电滤波计数(ms)
+unsigned char g_mode;                       // 当前档位 MODE_*
+unsigned char g_bright_pct;                 // 当前档亮度 10~100（%）
+unsigned char g_dim_up;                     // 下次长按调光方向 0=降 1=升
+unsigned char g_dimming;                    // 1=正在长按调光
+unsigned char g_lvd_low_ms;                 // LVD 低电持续计时(ms)
 
 // 按键模块内部状态
-unsigned char g_key_ctx;
-unsigned char g_key_stable;         // 去抖后的稳定电平 0=松 1=按
-unsigned char g_key_pressed;        // 本次按下是否已被去抖确认
-unsigned char g_key_db;             // 去抖计数
-unsigned char g_key_second;         // 本次按下是双击的第二下
-unsigned char g_key_long_sent;      // ACTIVE 长按事件已发出
-unsigned char g_key_hold3_sent;     // OFF/SLEEP 3s 长按事件已发出
-unsigned char g_key_step_ms;        // 调光步进计时
-unsigned int  g_key_hold_ms;        // 按下持续时间(ms)
-unsigned int  g_key_wait_ms;        // 单击等待(双击窗口,ms)
+unsigned char g_key_context;                // 按键上下文 KEY_CTX_*
+unsigned char g_key_stable_level;           // 去抖后的稳定电平 0=松 1=按
+unsigned char g_key_press_ok;               // 本次按下是否已通过去抖确认
+unsigned char g_key_debounce_ms;            // 去抖计时(ms)
+unsigned char g_key_second_press;           // 本次按下是双击的第二下
+unsigned char g_key_long_sent;              // ACTIVE 长按事件已发出
+unsigned char g_key_long_3s_sent;           // OFF/SLEEP 3s 长按事件已发出
+unsigned char g_key_repeat_ms;              // 长按保持事件间隔计时(ms)（调光步进）
+unsigned int  g_key_press_ms;               // 按下持续时间(ms)
+unsigned int  g_key_double_wait_ms;         // 双击等待剩余时间(ms)
 
-// 彩灯自动变色（哈瑞宝顺序：红->绿->橙->黄->蓝->粉，无 Off）
-unsigned char g_rgb_seg;            // 0红 1绿 2橙 3黄 4蓝 5粉
-unsigned int  g_rgb_ms;             // 当前颜色保持计时(ms)
-unsigned char g_rgb_lock;           // 1=锁定颜色
+// 彩灯自动渐变（哈瑞宝顺序：红->绿->橙->黄->蓝->粉，无 Off）
+unsigned char g_rgb_target;                 // 正在渐变去的目标色 0红 1绿 2橙 3黄 4蓝 5粉
+unsigned char g_rgb_r;                      // 当前红通道值 0~100
+unsigned char g_rgb_g;                      // 当前绿通道值 0~100
+unsigned char g_rgb_b;                      // 当前蓝通道值 0~100
+signed char   g_rgb_step_r;                 // 本段每步红通道增量(-2~2)
+signed char   g_rgb_step_g;                 // 本段每步绿通道增量(-2~2)
+signed char   g_rgb_step_b;                 // 本段每步蓝通道增量(-2~2)
+unsigned char g_rgb_step_cnt;               // 本段渐变已走步数 0~50
+unsigned int  g_rgb_fade_ms;                // 渐变步进计时(ms)
+unsigned char g_rgb_lock;                   // 1=锁定当前颜色（停止渐变）
 
 // 红光慢闪
-unsigned int  g_red_ms;
-unsigned char g_red_on;
+unsigned int  g_red_flash_ms;               // 半周期计时(ms)
+unsigned char g_red_flash_on;               // 1=红灯亮 0=灭
 
-// 30min 定时
-unsigned int  g_timer_sec;
-unsigned int  g_timer_ms;
+// 30min 定时（倒计时）
+unsigned int  g_timer_remain_sec;           // 剩余秒
+unsigned int  g_timer_remain_ms;            // 秒内毫秒计数
 
 // PWM 动态写 IOC 寄存器临时量（IOCP_W1 内联汇编引用全局符号）
-volatile unsigned char g_ph;
-volatile unsigned char g_pl;
+volatile unsigned char g_pwm_hi_byte;       // 写入值高字节（PRD 高4位+PDC 高4位）
+volatile unsigned char g_pwm_lo_byte;       // 写入值低字节
 
 //==================== 函数声明 ====================//
 // 系统/硬件层
@@ -213,41 +232,44 @@ void bsp_tick_wait(void);
 void bsp_wait_ms(unsigned int ms);
 void bsp_sleep_p5(unsigned char mask);
 // 按键模块
-void key_clear(unsigned char ctx, unsigned char stable);
-void key_reset(unsigned char ctx);
-void key_arm(unsigned char ctx);
+void key_clear(unsigned char context, unsigned char stable);
+void key_reset(unsigned char context);
+void key_arm(unsigned char context);
 unsigned char key_scan_1ms(void);
 unsigned char key_is_down(void);
 // 灯效输出层
 void lamp_all_off(void);
-void lamp_pwm_duty(unsigned char ch, unsigned int pdc);
-unsigned int lamp_bright_pdc(unsigned char b);
-unsigned int lamp_rgb_pdc(unsigned char w);
-void lamp_output_4200(unsigned char bright);
-void lamp_output_2700(unsigned char bright);
+void lamp_pwm_duty(unsigned char channel, unsigned int pdc);
+unsigned int lamp_bright_pdc(unsigned char bright_pct);
+unsigned int lamp_rgb_pdc(unsigned char channel_level);
+void lamp_output_4200k(unsigned char bright_pct);
+void lamp_output_2700k(unsigned char bright_pct);
 void lamp_rgb_update(void);
+signed char lamp_rgb_step_delta(unsigned char cur, unsigned char target);
+void lamp_rgb_fade_prepare(void);
+void lamp_rgb_fade_step(void);
 void lamp_apply_bright(void);
-void blink_red3(void);
-void blink_white3(void);
+void blink_red_3_time(void);
+void blink_white_3_time(void);
 // 业务模式层
 void mode_enter_off(void);
-void mode_enter_w4200(void);
-void mode_enter_w2700(void);
+void mode_enter_4200k(void);
+void mode_enter_2700k(void);
 void mode_enter_rgb(void);
-void mode_enter_redflash(void);
+void mode_enter_red_flash(void);
 unsigned char mode_is_active(void);
 void mode_next(void);
 void dim_step(void);
 void mode_active_key(unsigned char ev);
 void mode_rgb_task(void);
-void mode_redflash_task(void);
+void mode_red_flash_task(void);
 void mode_timer_task(void);
 unsigned char battery_poll_1ms(void);
 void mode_run_active(void);
 void hall_off_wait_open(void);
 void mode_off_standby(void);
 unsigned char mode_user_sleep(void);
-void mode_lowbat_process(void);
+void mode_low_bat_process(void);
 
 //====================================================================//
 // 主程序：只做上电判定与模式分发
@@ -259,22 +281,22 @@ void main(void)
 
     if (!VBUS_PLUGGED() && LVD_IS_LOW())
     {
-        g_mode = MODE_LOWBAT;
+        g_mode = MODE_LOW_BAT;
     }
     else if (!HALL_HIGH())
     {
-        mode_enter_w4200();             // 上电默认：常亮档 4200K 100%
+        mode_enter_4200k();             // 上电默认：常亮档 4200K 100%
     }
 
     while (1)
     {
-        if (g_mode == MODE_LOWBAT)
+        if (g_mode == MODE_LOW_BAT)
         {
-            mode_lowbat_process();          // 红灯闪3s + SLEEP 等充电器
-            g_mode = MODE_W4200;
+            mode_low_bat_process();          // 红灯闪3s + SLEEP 等充电器
+            g_mode = MODE_4200K;
             if (!HALL_HIGH())
             {
-                mode_enter_w4200();         // 充电激活后默认 4200K 常亮档
+                mode_enter_4200k();         // 充电激活后默认 4200K 常亮档
             }
             continue;
         }
@@ -282,7 +304,7 @@ void main(void)
         if (HALL_HIGH())
         {
             hall_off_wait_open();           // 霍尔高：全灭 SLEEP，等霍尔回低
-            mode_enter_w4200();             // 霍尔重新打开 -> 默认 4200K 常亮档
+            mode_enter_4200k();             // 霍尔重新打开 -> 默认 4200K 常亮档
             continue;
         }
 
@@ -291,7 +313,7 @@ void main(void)
             mode_off_standby();             // OFF 待机，返回时退出到默认 4200K
             if (!HALL_HIGH())
             {
-                mode_enter_w4200();
+                mode_enter_4200k();
             }
             continue;
         }
@@ -374,33 +396,40 @@ void bsp_init(void)
     PWM3CON = 0xA0;
 
     // 全局变量初值
-    g_ms = 0;
-    g_mode = MODE_W4200;
-    g_bright = 100;
+    g_tick_ms = 0;
+    g_mode = MODE_4200K;
+    g_bright_pct = 100;
     g_dim_up = 0;
     g_dimming = 0;
-    g_lvd_cnt = 0;
+    g_lvd_low_ms = 0;
 
-    g_key_ctx = KEY_CTX_ACTIVE;
-    g_key_stable = 0;
-    g_key_pressed = 0;
-    g_key_db = 0;
-    g_key_second = 0;
+    g_key_context = KEY_CTX_ACTIVE;
+    g_key_stable_level = 0;
+    g_key_press_ok = 0;
+    g_key_debounce_ms = 0;
+    g_key_second_press = 0;
     g_key_long_sent = 0;
-    g_key_hold3_sent = 0;
-    g_key_step_ms = 0;
-    g_key_hold_ms = 0;
-    g_key_wait_ms = 0;
+    g_key_long_3s_sent = 0;
+    g_key_repeat_ms = 0;
+    g_key_press_ms = 0;
+    g_key_double_wait_ms = 0;
 
-    g_rgb_seg = 0;
-    g_rgb_ms = 0;
+    g_rgb_target = 0;
+    g_rgb_r = 0;
+    g_rgb_g = 0;
+    g_rgb_b = 0;
+    g_rgb_step_r = 0;
+    g_rgb_step_g = 0;
+    g_rgb_step_b = 0;
+    g_rgb_step_cnt = 0;
+    g_rgb_fade_ms = 0;
     g_rgb_lock = 0;
-    g_red_ms = 0;
-    g_red_on = 0;
-    g_timer_sec = 0;
-    g_timer_ms = 0;
-    g_ph = 0;
-    g_pl = 0;
+    g_red_flash_ms = 0;
+    g_red_flash_on = 0;
+    g_timer_remain_sec = 0;
+    g_timer_remain_ms = 0;
+    g_pwm_hi_byte = 0;
+    g_pwm_lo_byte = 0;
 
     // 1ms 时基：TCC=6 -> (256-6)*4us=1000us
     TCC = 6;
@@ -415,9 +444,9 @@ void bsp_tick_wait(void)
     while (1)
     {
         DI();
-        if (g_ms)
+        if (g_tick_ms)
         {
-            g_ms--;
+            g_tick_ms--;
             EI();
             return;
         }
@@ -462,42 +491,42 @@ void bsp_sleep_p5(unsigned char mask)
     IOCP_W(WDTCR, 0x00);
     IOCP_W(IMR, 0x01);
     LVDCON = 0x89;
-    g_ms = 0;
+    g_tick_ms = 0;
     EI();
 }
 
 //====================================================================//
 // 按键模块（key）：只输出手势事件，不含任何业务逻辑
 //====================================================================//
-void key_clear(unsigned char ctx, unsigned char stable)
+void key_clear(unsigned char context, unsigned char stable)
 {
-    g_key_ctx = ctx;
-    g_key_stable = stable;
-    g_key_pressed = 0;
-    g_key_db = 0;
-    g_key_second = 0;
+    g_key_context = context;
+    g_key_stable_level = stable;
+    g_key_press_ok = 0;
+    g_key_debounce_ms = 0;
+    g_key_second_press = 0;
     g_key_long_sent = 0;
-    g_key_hold3_sent = 0;
-    g_key_step_ms = 0;
-    g_key_hold_ms = 0;
-    g_key_wait_ms = 0;
+    g_key_long_3s_sent = 0;
+    g_key_repeat_ms = 0;
+    g_key_press_ms = 0;
+    g_key_double_wait_ms = 0;
 }
 
 // 进入新模式/档位时调用：当前若正按着键不算一次新按键（需先松开）
-void key_reset(unsigned char ctx)
+void key_reset(unsigned char context)
 {
-    key_clear(ctx, KEY_DOWN() ? 1 : 0);
+    key_clear(context, KEY_DOWN() ? 1 : 0);
 }
 
 // 休眠唤醒后重新开始检测按键：按“松开”状态重新去抖（防毛刺）
-void key_arm(unsigned char ctx)
+void key_arm(unsigned char context)
 {
-    key_clear(ctx, 0);
+    key_clear(context, 0);
 }
 
 unsigned char key_is_down(void)
 {
-    return g_key_stable;
+    return g_key_stable_level;
 }
 
 // 每 1ms 调用一次，返回 KEY_EVT_*（无事件返回 KEY_EVT_NONE）
@@ -510,42 +539,42 @@ unsigned char key_scan_1ms(void)
     ev = KEY_EVT_NONE;
 
     // 1) 去抖 + 按下/松开沿
-    if (raw != g_key_stable)
+    if (raw != g_key_stable_level)
     {
-        g_key_db++;
-        if (g_key_db >= KEY_DB_MS)
+        g_key_debounce_ms++;
+        if (g_key_debounce_ms >= KEY_DEBOUNCE_MS)
         {
-            g_key_db = 0;
-            g_key_stable = raw;
+            g_key_debounce_ms = 0;
+            g_key_stable_level = raw;
             if (raw)
             {
                 // 按下沿
-                g_key_pressed = 1;
-                g_key_hold_ms = 0;
-                g_key_step_ms = 0;
+                g_key_press_ok = 1;
+                g_key_press_ms = 0;
+                g_key_repeat_ms = 0;
                 g_key_long_sent = 0;
-                g_key_hold3_sent = 0;
-                if (g_key_ctx == KEY_CTX_ACTIVE && g_key_wait_ms)
+                g_key_long_3s_sent = 0;
+                if (g_key_context == KEY_CTX_ACTIVE && g_key_double_wait_ms)
                 {
-                    g_key_wait_ms = 0;      // 双击窗口内第二下：取消单击
-                    g_key_second = 1;
+                    g_key_double_wait_ms = 0;      // 双击窗口内第二下：取消单击
+                    g_key_second_press = 1;
                 }
                 else
                 {
-                    g_key_second = 0;
+                    g_key_second_press = 0;
                 }
             }
             else
             {
                 // 松开沿：只有经过有效按下才产生事件
-                if (g_key_pressed)
+                if (g_key_press_ok)
                 {
-                    g_key_pressed = 0;
-                    if (g_key_ctx == KEY_CTX_ACTIVE)
+                    g_key_press_ok = 0;
+                    if (g_key_context == KEY_CTX_ACTIVE)
                     {
-                        if (g_key_second)
+                        if (g_key_second_press)
                         {
-                            g_key_second = 0;
+                            g_key_second_press = 0;
                             ev = g_key_long_sent ? KEY_EVT_RELEASE : KEY_EVT_DOUBLE;
                         }
                         else if (g_key_long_sent)
@@ -554,66 +583,66 @@ unsigned char key_scan_1ms(void)
                         }
                         else
                         {
-                            g_key_wait_ms = KEY_DOUBLE_MS;  // 等双击窗口
+                            g_key_double_wait_ms = KEY_DOUBLE_MS;  // 等双击窗口
                         }
                     }
-                    else if (g_key_ctx == KEY_CTX_OFF)
+                    else if (g_key_context == KEY_CTX_OFF)
                     {
-                        ev = g_key_hold3_sent ? KEY_EVT_RELEASE : KEY_EVT_SHORT;
+                        ev = g_key_long_3s_sent ? KEY_EVT_RELEASE : KEY_EVT_SHORT;
                     }
                     else
                     {
                         ev = KEY_EVT_RELEASE;
                     }
                 }
-                g_key_second = 0;
+                g_key_second_press = 0;
                 g_key_long_sent = 0;
-                g_key_hold3_sent = 0;
+                g_key_long_3s_sent = 0;
             }
         }
     }
     else
     {
-        g_key_db = 0;
+        g_key_debounce_ms = 0;
     }
 
     // 2) 按住计时：长按 / 调光保持
-    if (g_key_stable && g_key_pressed)
+    if (g_key_stable_level && g_key_press_ok)
     {
-        if (g_key_hold_ms < 60000)
+        if (g_key_press_ms < 60000)
         {
-            g_key_hold_ms++;
+            g_key_press_ms++;
         }
-        if (g_key_ctx == KEY_CTX_ACTIVE)
+        if (g_key_context == KEY_CTX_ACTIVE)
         {
-            if (!g_key_long_sent && g_key_hold_ms >= KEY_DIM_MS)
+            if (!g_key_long_sent && g_key_press_ms >= KEY_LONG_MS)
             {
                 g_key_long_sent = 1;
-                g_key_step_ms = 0;
+                g_key_repeat_ms = 0;
                 ev = KEY_EVT_LONG;
             }
             else if (g_key_long_sent)
             {
-                g_key_step_ms++;
-                if (g_key_step_ms >= DIM_STEP_MS)
+                g_key_repeat_ms++;
+                if (g_key_repeat_ms >= DIM_STEP_MS)
                 {
-                    g_key_step_ms = 0;
+                    g_key_repeat_ms = 0;
                     ev = KEY_EVT_HOLD;
                 }
             }
         }
-        else if (!g_key_hold3_sent && g_key_hold_ms >= KEY_SLEEP_MS)
+        else if (!g_key_long_3s_sent && g_key_press_ms >= KEY_LONG_3S_MS)
         {
-            g_key_hold3_sent = 1;
+            g_key_long_3s_sent = 1;
             ev = KEY_EVT_LONG;
         }
     }
 
     // 3) 双击窗口结束 -> 单击
-    if (g_key_wait_ms)
+    if (g_key_double_wait_ms)
     {
-        g_key_wait_ms--;
-        if (g_key_wait_ms == 0)
+        g_key_double_wait_ms--;
+        if (g_key_double_wait_ms == 0)
         {
             ev = KEY_EVT_SHORT;
         }
@@ -626,56 +655,56 @@ unsigned char key_scan_1ms(void)
 //====================================================================//
 // PWM 占空比动态写入（IOCP_W 只支持数字字面量，动态值走 IOCP_W1）
 //   pdc 范围 1~1001：PRDCH 高 4 位固定 PRD 高位=3，低 4 位=PDC 高 4 位
-void lamp_pwm_duty(unsigned char ch, unsigned int pdc)
+void lamp_pwm_duty(unsigned char channel, unsigned int pdc)
 {
-    g_ph = (unsigned char)(0x30 | (pdc >> 8));
-    g_pl = (unsigned char)(pdc & 0x00FF);
-    if (ch == 1)
+    g_pwm_hi_byte = (unsigned char)(0x30 | (pdc >> 8));
+    g_pwm_lo_byte = (unsigned char)(pdc & 0x00FF);
+    if (channel == 1)
     {
-        IOCP_W1(PRDCH1, _g_ph);
-        IOCP_W1(PDCL1, _g_pl);
+        IOCP_W1(PRDCH1, _g_pwm_hi_byte);
+        IOCP_W1(PDCL1, _g_pwm_lo_byte);
     }
-    else if (ch == 2)
+    else if (channel == 2)
     {
-        IOCP_W1(PRDCH2, _g_ph);
-        IOCP_W1(PDCL2, _g_pl);
+        IOCP_W1(PRDCH2, _g_pwm_hi_byte);
+        IOCP_W1(PDCL2, _g_pwm_lo_byte);
     }
     else
     {
-        IOCP_W1(PRDCH3, _g_ph);
-        IOCP_W1(PDCL3, _g_pl);
+        IOCP_W1(PRDCH3, _g_pwm_hi_byte);
+        IOCP_W1(PDCL3, _g_pwm_lo_byte);
     }
 }
 
-unsigned int lamp_bright_pdc(unsigned char b)
+unsigned int lamp_bright_pdc(unsigned char bright_pct)
 {
-    if (b >= 100)
+    if (bright_pct >= 100)
     {
         return 1;           // 100%：写 0 实测恒高不亮，写 1 约 99.9%
     }
-    if (b == 0)
+    if (bright_pct == 0)
     {
         return 1001;        // 灭：大于 PRD 恒高(RGB 灭 / IPWM 恒低关栅极)
     }
-    return ((unsigned int)(100 - b)) * 10;
+    return ((unsigned int)(100 - bright_pct)) * 10;
 }
 
-unsigned int lamp_rgb_pdc(unsigned char w)
+unsigned int lamp_rgb_pdc(unsigned char channel_level)
 {
-    unsigned char s;
-    if (w == 0 || g_bright == 0)
+    unsigned char scaled_level;
+    if (channel_level == 0 || g_bright_pct == 0)
     {
         return 1001;
     }
-    if (g_bright >= 100)
+    if (g_bright_pct >= 100)
     {
-        s = w;
+        scaled_level = channel_level;
     }
     else
     {
-        s = (unsigned char)(((unsigned int)w * g_bright) / 100);
+        scaled_level = (unsigned char)(((unsigned int)channel_level * g_bright_pct) / 100);
     }
-    return lamp_bright_pdc(s);
+    return lamp_bright_pdc(scaled_level);
 }
 
 // 全灭：关 PWM、占空比回“灭”、所有输出脚置安全电平
@@ -704,10 +733,10 @@ void lamp_all_off(void)
 }
 
 // 点亮 4200K 灯：P50 经 IPWM2 驱动 Q1；P60 设输入避免把 RGB 绿带亮
-void lamp_output_4200(unsigned char bright)
+void lamp_output_4200k(unsigned char bright_pct)
 {
     lamp_all_off();
-    lamp_pwm_duty(2, lamp_bright_pdc(bright));
+    lamp_pwm_duty(2, lamp_bright_pdc(bright_pct));
     PWM1CON = 0xA0;         // P61/PWM1 恒高灭
     PWM2CON = 0xE0;         // PWM2 + IPWM2 -> P50 4200K
     PWM3CON = 0xA0;         // P66/PWM3 恒高灭
@@ -715,10 +744,10 @@ void lamp_output_4200(unsigned char bright)
 }
 
 // 点亮 2700K 灯 + ZS 定时指示：P51 经 IPWM1 驱动 Q2；P61 设输入避免带亮 RGB 红
-void lamp_output_2700(unsigned char bright)
+void lamp_output_2700k(unsigned char bright_pct)
 {
     lamp_all_off();
-    lamp_pwm_duty(1, lamp_bright_pdc(bright));
+    lamp_pwm_duty(1, lamp_bright_pdc(bright_pct));
     PORT6 = 0xC3;           // P67(ZS) 高亮；RGB 脚高灭
     IOCP_W(P6CR, 0x02);     // P61 设输入
     PWM1CON = 0xE0;         // PWM1 + IPWM1 -> P51 2700K
@@ -726,39 +755,75 @@ void lamp_output_2700(unsigned char bright)
     PWM3CON = 0xA0;
 }
 
-// RGB 自动变色（按哈瑞宝顺序，无 Off）：
-//   红 -> 绿 -> 橙 -> 黄 -> 蓝 -> 粉 -> 红，每色约 1s
-//   橙 = 红全亮+绿半亮；粉 = 红全亮+蓝全亮（与哈瑞宝配色一致）
+// 把当前 RGB 通道值（0~100，已含档位亮度 g_bright_pct）输出到三路 PWM
+//   红 P61/PWM1、绿 P60/PWM2、蓝 P66/PWM3；调光时直接调用即可生效
 void lamp_rgb_update(void)
 {
-    unsigned char r;
-    unsigned char g;
-    unsigned char b;
+    lamp_pwm_duty(1, lamp_rgb_pdc(g_rgb_r));   // 红 P61/PWM1
+    lamp_pwm_duty(2, lamp_rgb_pdc(g_rgb_g));   // 绿 P60/PWM2
+    lamp_pwm_duty(3, lamp_rgb_pdc(g_rgb_b));   // 蓝 P66/PWM3
+}
 
-    switch (g_rgb_seg)
+// 单通道每步增量：色表通道值只有 0/50/100，配合 50 步/段：
+//   差 100 -> 每步 +/-2，差 50 -> 每步 +/-1，差 0 -> 0
+signed char lamp_rgb_step_delta(unsigned char cur, unsigned char target)
+{
+    if (target > cur)
     {
-        case 0: r = 100; g = 0;   b = 0;   break;    // 红
-        case 1: r = 0;   g = 100; b = 0;   break;    // 绿
-        case 2: r = 100; g = 50;  b = 0;   break;    // 橙
-        case 3: r = 100; g = 100; b = 0;   break;    // 黄
-        case 4: r = 0;   g = 0;   b = 100; break;    // 蓝
-        default: r = 100; g = 0;  b = 100; break;    // 粉
+        return ((target - cur) >= 100) ? 2 : 1;
     }
-    lamp_pwm_duty(1, lamp_rgb_pdc(r));   // 红 P61/PWM1
-    lamp_pwm_duty(2, lamp_rgb_pdc(g));   // 绿 P60/PWM2
-    lamp_pwm_duty(3, lamp_rgb_pdc(b));   // 蓝 P66/PWM3
+    if (cur > target)
+    {
+        return ((cur - target) >= 100) ? -2 : -1;
+    }
+    return 0;
+}
+
+// 按当前颜色到目标色 g_rgb_target 计算每步增量（在纯色起点调用）：
+// 目标色（哈瑞宝顺序，无 Off）：
+//   红(100,0,0) -> 绿(0,100,0) -> 橙(100,50,0) -> 黄(100,100,0)
+//   -> 蓝(0,0,100) -> 粉(100,0,100) -> 红
+void lamp_rgb_fade_prepare(void)
+{
+    unsigned char to_r;
+    unsigned char to_g;
+    unsigned char to_b;
+
+    switch (g_rgb_target)
+    {
+        case 0: to_r = 100; to_g = 0;   to_b = 0;   break;    // 红
+        case 1: to_r = 0;   to_g = 100; to_b = 0;   break;    // 绿
+        case 2: to_r = 100; to_g = 50;  to_b = 0;   break;    // 橙
+        case 3: to_r = 100; to_g = 100; to_b = 0;   break;    // 黄
+        case 4: to_r = 0;   to_g = 0;   to_b = 100; break;    // 蓝
+        default: to_r = 100; to_g = 0;  to_b = 100; break;    // 粉
+    }
+
+    g_rgb_step_r = lamp_rgb_step_delta(g_rgb_r, to_r);
+    g_rgb_step_g = lamp_rgb_step_delta(g_rgb_g, to_g);
+    g_rgb_step_b = lamp_rgb_step_delta(g_rgb_b, to_b);
+}
+
+// 彩灯渐变走一步：当前通道值按增量靠近目标色并输出
+// 每段 50 步（20ms/步）走完正好到达目标纯色，见 RGB_FADE_STEPS
+void lamp_rgb_fade_step(void)
+{
+    g_rgb_r = (unsigned char)((int)g_rgb_r + (int)g_rgb_step_r);
+    g_rgb_g = (unsigned char)((int)g_rgb_g + (int)g_rgb_step_g);
+    g_rgb_b = (unsigned char)((int)g_rgb_b + (int)g_rgb_step_b);
+    lamp_rgb_update();
 }
 
 // 当前档位亮度变化后立即生效
 void lamp_apply_bright(void)
 {
-    if (g_mode == MODE_W4200)
+    if (g_mode == MODE_4200K)
     {
-        lamp_pwm_duty(2, lamp_bright_pdc(g_bright));
+        lamp_pwm_duty(2, lamp_bright_pdc(g_bright_pct));
     }
-    else if (g_mode == MODE_W2700)
+    else if (g_mode == MODE_2700K)
     {
-        lamp_pwm_duty(1, lamp_bright_pdc(g_bright));
+        lamp_pwm_duty(1, lamp_bright_pdc(g_bright_pct));
     }
     else if (g_mode == MODE_RGB)
     {
@@ -767,7 +832,7 @@ void lamp_apply_bright(void)
 }
 
 // 红灯闪 3 次（进入休眠提示）
-void blink_red3(void)
+void blink_red_3_time(void)
 {
     unsigned char i;
     lamp_all_off();
@@ -781,12 +846,12 @@ void blink_red3(void)
 }
 
 // 4200K 暖白闪 3 次（退出休眠提示）
-void blink_white3(void)
+void blink_white_3_time(void)
 {
     unsigned char i;
     for (i = 0; i < 3; i++)
     {
-        lamp_output_4200(100);
+        lamp_output_4200k(100);
         bsp_wait_ms(BLINK_HALF_MS);
         lamp_all_off();
         bsp_wait_ms(BLINK_HALF_MS);
@@ -804,60 +869,65 @@ void mode_enter_off(void)
 }
 
 // 进入默认常亮档：4200K 100%，ZS 灭
-void mode_enter_w4200(void)
+void mode_enter_4200k(void)
 {
-    g_mode = MODE_W4200;
-    g_bright = 100;
+    g_mode = MODE_4200K;
+    g_bright_pct = 100;
     g_dim_up = 0;
     g_dimming = 0;
-    g_lvd_cnt = 0;
+    g_lvd_low_ms = 0;
     key_reset(KEY_CTX_ACTIVE);
-    lamp_output_4200(100);
+    lamp_output_4200k(100);
 }
 
 // 进入定时档：2700K 100% + 30min + ZS 亮
-void mode_enter_w2700(void)
+void mode_enter_2700k(void)
 {
-    g_mode = MODE_W2700;
-    g_bright = 100;
+    g_mode = MODE_2700K;
+    g_bright_pct = 100;
     g_dim_up = 0;
     g_dimming = 0;
-    g_lvd_cnt = 0;
-    g_timer_sec = TIMER_30MIN_SEC;
-    g_timer_ms = 0;
+    g_lvd_low_ms = 0;
+    g_timer_remain_sec = TIMER_30MIN_SEC;
+    g_timer_remain_ms = 0;
     key_reset(KEY_CTX_ACTIVE);
-    lamp_output_2700(100);
+    lamp_output_2700k(100);
 }
 
-// 进入彩灯档：从红色开始自动变色，亮度 100%
+// 进入彩灯档：从红色开始平滑自动渐变（下一目标色绿），亮度 100%
 void mode_enter_rgb(void)
 {
     g_mode = MODE_RGB;
-    g_bright = 100;
+    g_bright_pct = 100;
     g_dim_up = 0;
     g_dimming = 0;
-    g_lvd_cnt = 0;
-    g_rgb_seg = 0;
-    g_rgb_ms = 0;
+    g_lvd_low_ms = 0;
+    g_rgb_target = 1;          // 目标色：绿（当前显示红，进入后向绿渐变）
+    g_rgb_r = 100;          // 初始显示红 (100,0,0)
+    g_rgb_g = 0;
+    g_rgb_b = 0;
+    g_rgb_step_cnt = 0;
+    g_rgb_fade_ms = 0;
     g_rgb_lock = 0;
     key_reset(KEY_CTX_ACTIVE);
     lamp_all_off();
     PWM1CON = 0xA0;         // 仅 PWM1/PWM2/PWM3 输出，不启用 IPWM
     PWM2CON = 0xA0;
     PWM3CON = 0xA0;
+    lamp_rgb_fade_prepare();    // 红 -> 绿 每步增量
     lamp_rgb_update();      // 初始红色 100%
 }
 
 // 进入红光慢闪档
-void mode_enter_redflash(void)
+void mode_enter_red_flash(void)
 {
-    g_mode = MODE_REDFLASH;
-    g_bright = 100;
+    g_mode = MODE_RED_FLASH;
+    g_bright_pct = 100;
     g_dim_up = 0;
     g_dimming = 0;
-    g_lvd_cnt = 0;
-    g_red_ms = 0;
-    g_red_on = 1;
+    g_lvd_low_ms = 0;
+    g_red_flash_ms = 0;
+    g_red_flash_on = 1;
     key_reset(KEY_CTX_ACTIVE);
     lamp_all_off();
     LAMP_RED_ON();
@@ -865,25 +935,25 @@ void mode_enter_redflash(void)
 
 unsigned char mode_is_active(void)
 {
-    return (g_mode >= MODE_W4200 && g_mode <= MODE_REDFLASH) ? 1 : 0;
+    return (g_mode >= MODE_4200K && g_mode <= MODE_RED_FLASH) ? 1 : 0;
 }
 
 // 单击：常亮4200 -> 定时2700 -> 彩灯 -> 红光慢闪 -> OFF
 void mode_next(void)
 {
-    if (g_mode == MODE_W4200)
+    if (g_mode == MODE_4200K)
     {
-        mode_enter_w2700();
+        mode_enter_2700k();
     }
-    else if (g_mode == MODE_W2700)
+    else if (g_mode == MODE_2700K)
     {
         mode_enter_rgb();
     }
     else if (g_mode == MODE_RGB)
     {
-        mode_enter_redflash();
+        mode_enter_red_flash();
     }
-    else if (g_mode == MODE_REDFLASH)
+    else if (g_mode == MODE_RED_FLASH)
     {
         mode_enter_off();
     }
@@ -893,16 +963,16 @@ void dim_step(void)
 {
     if (g_dim_up)
     {
-        if (g_bright < 100)
+        if (g_bright_pct < 100)
         {
-            g_bright++;
+            g_bright_pct++;
         }
     }
     else
     {
-        if (g_bright > DIM_MIN)
+        if (g_bright_pct > DIM_MIN_PCT)
         {
-            g_bright--;
+            g_bright_pct--;
         }
     }
     lamp_apply_bright();
@@ -924,7 +994,7 @@ void mode_active_key(unsigned char ev)
     }
     else if (ev == KEY_EVT_LONG)
     {
-        if (g_mode == MODE_W4200 || g_mode == MODE_W2700 || g_mode == MODE_RGB)
+        if (g_mode == MODE_4200K || g_mode == MODE_2700K || g_mode == MODE_RGB)
         {
             g_dimming = 1;                  // 常亮/定时/彩灯长按开始调光
         }
@@ -946,33 +1016,42 @@ void mode_active_key(unsigned char ev)
     }
 }
 
+// 彩灯自动渐变：每 20ms 走一步，每段 50 步(~1s)到达目标纯色后切下一色
+// 双击锁色时停住当前颜色（含渐变中间色），此时长按调光仍然生效
 void mode_rgb_task(void)
 {
     if (g_rgb_lock)
     {
         return;
     }
-    g_rgb_ms++;
-    if (g_rgb_ms >= RGB_COLOR_MS)
+    g_rgb_fade_ms++;
+    if (g_rgb_fade_ms < RGB_FADE_STEP_MS)
     {
-        g_rgb_ms = 0;
-        g_rgb_seg++;
-        if (g_rgb_seg >= 6)
+        return;
+    }
+    g_rgb_fade_ms = 0;
+    lamp_rgb_fade_step();
+    g_rgb_step_cnt++;
+    if (g_rgb_step_cnt >= RGB_FADE_STEPS)
+    {
+        g_rgb_step_cnt = 0;
+        g_rgb_target++;
+        if (g_rgb_target >= 6)
         {
-            g_rgb_seg = 0;
+            g_rgb_target = 0;
         }
-        lamp_rgb_update();
+        lamp_rgb_fade_prepare();    // 以当前纯色为起点，瞄准下一目标色
     }
 }
 
-void mode_redflash_task(void)
+void mode_red_flash_task(void)
 {
-    g_red_ms++;
-    if (g_red_ms >= RED_HALF_MS)
+    g_red_flash_ms++;
+    if (g_red_flash_ms >= RED_FLASH_HALF_MS)
     {
-        g_red_ms = 0;
-        g_red_on = !g_red_on;
-        if (g_red_on)
+        g_red_flash_ms = 0;
+        g_red_flash_on = !g_red_flash_on;
+        if (g_red_flash_on)
         {
             LAMP_RED_ON();
         }
@@ -985,15 +1064,15 @@ void mode_redflash_task(void)
 
 void mode_timer_task(void)
 {
-    g_timer_ms++;
-    if (g_timer_ms >= 1000)
+    g_timer_remain_ms++;
+    if (g_timer_remain_ms >= 1000)
     {
-        g_timer_ms = 0;
-        if (g_timer_sec)
+        g_timer_remain_ms = 0;
+        if (g_timer_remain_sec)
         {
-            g_timer_sec--;
+            g_timer_remain_sec--;
         }
-        if (g_timer_sec == 0)
+        if (g_timer_remain_sec == 0)
         {
             mode_enter_off();           // 30min 到，关灯进 OFF 档
         }
@@ -1005,24 +1084,24 @@ unsigned char battery_poll_1ms(void)
 {
     if (VBUS_PLUGGED())
     {
-        g_lvd_cnt = 0;
+        g_lvd_low_ms = 0;
         return 0;
     }
     if (LVD_IS_LOW())
     {
-        if (g_lvd_cnt < LVD_FILTER_MS)
+        if (g_lvd_low_ms < LVD_FILTER_MS)
         {
-            g_lvd_cnt++;
+            g_lvd_low_ms++;
         }
-        if (g_lvd_cnt >= LVD_FILTER_MS)
+        if (g_lvd_low_ms >= LVD_FILTER_MS)
         {
-            g_lvd_cnt = 0;
+            g_lvd_low_ms = 0;
             return 1;
         }
     }
     else
     {
-        g_lvd_cnt = 0;
+        g_lvd_low_ms = 0;
     }
     return 0;
 }
@@ -1054,7 +1133,7 @@ void mode_run_active(void)
 
         if (battery_poll_1ms())
         {
-            g_mode = MODE_LOWBAT;
+            g_mode = MODE_LOW_BAT;
             lamp_all_off();
             return;
         }
@@ -1063,11 +1142,11 @@ void mode_run_active(void)
         {
             mode_rgb_task();
         }
-        else if (g_mode == MODE_REDFLASH)
+        else if (g_mode == MODE_RED_FLASH)
         {
-            mode_redflash_task();
+            mode_red_flash_task();
         }
-        else if (g_mode == MODE_W2700)
+        else if (g_mode == MODE_2700K)
         {
             mode_timer_task();
         }
@@ -1097,14 +1176,14 @@ unsigned char mode_user_sleep(void)
         // 插着 USB 时 P53 不会产生电平变化，先直接判 VBUS，避免睡死
         if (VBUS_PLUGGED())
         {
-            blink_white3();
+            blink_white_3_time();
             g_mode = MODE_OFF;
             return 1;
         }
         bsp_sleep_p5(0x0C);         // P52 按键 + P53 充电器
         if (VBUS_PLUGGED())
         {
-            blink_white3();
+            blink_white_3_time();
             g_mode = MODE_OFF;
             return 1;
         }
@@ -1116,14 +1195,14 @@ unsigned char mode_user_sleep(void)
                 bsp_tick_wait();
                 if (VBUS_PLUGGED())
                 {
-                    blink_white3();
+                    blink_white_3_time();
                     g_mode = MODE_OFF;
                     return 1;
                 }
                 ev = key_scan_1ms();
                 if (ev == KEY_EVT_LONG)
                 {
-                    blink_white3();
+                    blink_white_3_time();
                     return 0;       // 长按 3s 退出 -> 默认 4200K
                 }
                 if (!KEY_DOWN() && !key_is_down())
@@ -1177,7 +1256,7 @@ void mode_off_standby(void)
                 }
                 if (ev == KEY_EVT_LONG)
                 {
-                    blink_red3();
+                    blink_red_3_time();
                     if (mode_user_sleep() == 1)
                     {
                         break;      // USB 激活：回 OFF 待机
@@ -1195,25 +1274,25 @@ void mode_off_standby(void)
 
 // 低电保护：红灯闪 3s（250ms 亮/灭 ×6）后关机休眠，仅 P53 充电器唤醒
 //   期间插充电器立即取消返回（主循环恢复默认 4200K）
-void mode_lowbat_process(void)
+void mode_low_bat_process(void)
 {
     unsigned char i;
 
     lamp_all_off();
-    for (i = 0; i < LOWBAT_CNT; i++)
+    for (i = 0; i < LOW_BAT_BLINK_CNT; i++)
     {
         if (VBUS_PLUGGED())
         {
             return;
         }
         LAMP_RED_ON();
-        bsp_wait_ms(LOWBAT_HALF_MS);
+        bsp_wait_ms(LOW_BAT_HALF_MS);
         LAMP_RED_OFF();
         if (VBUS_PLUGGED())
         {
             return;
         }
-        bsp_wait_ms(LOWBAT_HALF_MS);
+        bsp_wait_ms(LOW_BAT_HALF_MS);
     }
     lamp_all_off();
 
@@ -1239,7 +1318,7 @@ void int_isr(void) __interrupt
     {
         ISR = 0xFE;         // 先清 TCIF
         TCC += 6;           // 自补偿中断延迟，保持 1ms 节拍
-        g_ms++;
+        g_tick_ms++;
     }
 
     POP(_A_BUFF, _R3_BUFF);
